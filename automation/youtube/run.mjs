@@ -18,6 +18,7 @@ export async function processJob(job,{engine,yt,ledger,dir,renderer=render,visib
  job.attempts++;job.status='processing';await ledger.save();
  const file=join(dir,job.id+'.mp4');
  const acknowledge=async receipt=>{const previous={...job};Object.assign(job,{status:'uploaded',videoId:receipt.id,actualVisibility:receipt.visibility,uploadedAt:Date.now()});delete job.snapshot;delete job.session;delete job.lastError;try{await ledger.save()}catch(e){for(const k of Object.keys(job))delete job[k];Object.assign(job,previous);throw e}return true;};
+ let stage='resume';
  try{
   if(job.session){
    // Query a previous session before spending time rendering again. Successful
@@ -25,19 +26,31 @@ export async function processJob(job,{engine,yt,ledger,dir,renderer=render,visib
    let receipt;try{receipt=await yt.status(job.session,job.render.size)}catch(e){if(!e.uncertain)throw e;receipt=await yt.reconcile(job.id);if(!receipt){job.status='needs-review';job.lastError='Expired session could not be reconciled; retained to avoid a duplicate.';job.nextAttempt=now+24*3600000;await ledger.save();return false}}
    if(receipt.done)return await acknowledge(receipt);
   }
-  const result=await renderer(job,engine,file);
+  stage='render';const result=await renderer(job,engine,file);
   if(job.session&&(job.render.hash!==result.hash||job.render.size!==result.size))throw Error('Rendered bytes differ from saved upload session; held rather than corrupting the upload.');
-  if(!job.session){job.render=result;job.meta=metadata(job,engine,visibility);job.session=await yt.start(job.meta,result.size);await ledger.save();}
-  const receipt=await yt.upload(job.session,file,result.size);
+  if(!job.session){job.render=result;job.meta=metadata(job,engine,visibility);stage='session';job.session=await yt.start(job.meta,result.size);await ledger.save();}
+  stage='upload';const receipt=await yt.upload(job.session,file,result.size);
   return await acknowledge(receipt);
- }catch(e){job.status='retry';job.lastError=String(e.message||'Broadcast failed').replace(/https?:\/\/\S+/g,'[redacted URL]').slice(0,240);job.nextAttempt=now+backoff(job.attempts);await ledger.save();return false;}
+ }catch(e){
+  const known=String(e.message).match(/^YouTube (?:session creation failed|upload paused|authorization failed) \(\d{3}\)(?:: [a-zA-Z]+)?/)?.[0];
+  console.warn('Broadcast retry:',stage,known||'');
+  job.status='retry';job.lastError=String(e.message||'Broadcast failed').replace(/https?:\/\/\S+/g,'[redacted URL]').slice(0,240);job.nextAttempt=now+backoff(job.attempts);await ledger.save();return false;}
  finally{await rm(file,{force:true}).catch(()=>{})}
 }
 export async function main(env=process.env){
  const required=['GITHUB_TOKEN','GITHUB_REPOSITORY','YOUTUBE_CLIENT_ID','YOUTUBE_CLIENT_SECRET','YOUTUBE_REFRESH_TOKEN','HIGHLIGHTS_STATE_KEY'];const missing=required.filter(k=>!env[k]);if(missing.length)throw Error('Automatic uploads not activated. Configure repository secrets: '+missing.join(', '));
  const ledger=new Ledger({repo:env.GITHUB_REPOSITORY,token:env.GITHUB_TOKEN,key:env.HIGHLIGHTS_STATE_KEY}),yt=new YouTube({clientId:env.YOUTUBE_CLIENT_ID,clientSecret:env.YOUTUBE_CLIENT_SECRET,refreshToken:env.YOUTUBE_REFRESH_TOKEN});
+ const state=await ledger.load();
+ const counts={};
+ for(const job of Object.values(state.jobs)){
+  const label=job.status==='uploaded'?'receipts':job.status==='needs-review'?'review':'pending';
+  counts[label]=(counts[label]||0)+1;
+  const failure=job.lastError?.match(/^YouTube (?:session creation failed|upload paused) \(\d{3}\)/)?.[0];
+  if(failure)counts[failure]=(counts[failure]||0)+1;
+ }
+ console.log('Queue before authorization:',JSON.stringify(counts));
  await yt.verifyChannel(); // Always verify the actual token, never trust a handle in a config file.
- const state=await ledger.load(),dir=await mkdtemp(join(tmpdir(),'goalforge-broadcast-'));let sourceErrors=[];
+ const dir=await mkdtemp(join(tmpdir(),'goalforge-broadcast-'));let sourceErrors=[];
  try{
   const engine=await loadEngine(dir),found=await scan(engine);enqueue(state,found.jobs);sourceErrors=found.errors;
   const health=await json(SOURCE+'/api/health'),pkg=JSON.parse(await readFile('package.json','utf8'));
@@ -48,7 +61,7 @@ export async function main(env=process.env){
    if(Date.now()>end)break;
    if(await processJob(job,{engine,yt,ledger,dir,visibility:env.YOUTUBE_VISIBILITY||'public'}))uploaded++;
   }
-  const jobs=Object.values(state.jobs),pending=jobs.filter(j=>j.status!=='uploaded'),summary=`## GoalForge → NelyxGaming\n\nUploaded this run: ${uploaded}\n\nPending/retry: ${pending.length}\n\nSource rooms temporarily unavailable: ${sourceErrors.length}\n\n`+jobs.filter(j=>j.status==='uploaded').slice(-10).map(j=>`- https://www.youtube.com/watch?v=${j.videoId} (${j.actualVisibility})`).join('\n');
+  const jobs=Object.values(state.jobs),pending=jobs.filter(j=>j.status!=='uploaded'),summary=`## GoalForge → NelyxGaming\n\nUploaded this run: ${uploaded}\n\nPending/retry: ${pending.length}\n\nSource rooms temporarily unavailable: ${sourceErrors.length}\n\n`+jobs.filter(j=>j.status==='uploaded'&&j.actualVisibility==='public'&&/^[\w-]{11}$/.test(j.videoId)).slice(-10).map(j=>`- https://www.youtube.com/watch?v=${j.videoId} (${j.actualVisibility})`).join('\n');
   if(env.GITHUB_STEP_SUMMARY)await appendFile(env.GITHUB_STEP_SUMMARY,summary+'\n');console.log(JSON.stringify({uploaded,pending:pending.length,sourceErrors:sourceErrors.length,channel:TARGET_CHANNEL}));
   // Visible failure is preferable to silently pretending everything uploaded.
   if(sourceErrors.length||pending.some(j=>j.lastError))throw Error('Some broadcasts remain queued. See the encrypted ledger and the next scheduled retry.');
