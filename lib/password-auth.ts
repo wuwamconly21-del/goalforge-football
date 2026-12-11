@@ -13,7 +13,9 @@ async function sessionRow(r:Request,db:ArenaStore,name:string){let token=cookies
 export async function resolveManagerSession(r:Request,db:ArenaStore):Promise<ArenaIdentity|null>{const session=await sessionRow(r,db,'__Host-goalforge_manager');if(session?.value.kind!=='manager')return null;const row=await db.get(session.value.account);if(!row)return null;const config=JSON.parse(row.data);if(config.version!==session.value.version)return null;return {userId:'manager:'+row.id,displayName:config.name,isManager:true,sessionKey:session.row.id}}
 export async function resolveSession(r:Request,db:ArenaStore):Promise<ArenaIdentity|null>{
  let admin=await sessionRow(r,db,ADMIN);if(admin?.value.kind==='admin'){let config=await db.get(ADMIN_KEY);if(config){let c=JSON.parse(config.data),child=admin.value.adminId?(c.admins||[]).find((a:any)=>a.id===admin.value.adminId&&a.active):null;const valid=admin.value.adminId?child&&child.version===admin.value.version:admin.value.version===c.version;if(valid)return {userId:child?'local-admin:'+child.id:'local-admin',displayName:child?.username||c.username,isAdmin:true,isOwner:!child,canInviteAdmins:!child||child.canInviteAdmins===true,adminId:child?.id,sessionKey:admin.row.id}}}
+ if(new URL(r.url).pathname!=='/api/account'&&new URL(r.url).pathname!=='/api/community'){
  const manager=await resolveManagerSession(r,db);if(manager)return manager;
+ }
  let guest=await sessionRow(r,db,GUEST);if(guest?.value.kind==='guest'&&guest.value.viewer){
  const row=await db.get(guest.value.viewer);if(!row)return null;
  const v=JSON.parse(row.data);if(v.version!==guest.value.version)return null;
