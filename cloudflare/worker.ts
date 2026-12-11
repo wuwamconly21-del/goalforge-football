@@ -43,7 +43,7 @@ export async function apiRequest(request:Request,env:any){
  if(service==='premium')return createPremiumHandler(db,await resolveManagerSession(request,db),env)(request);
  if(service==='community')return communityRequest(request,env.ARENA);
  if(service==='arena'&&request.method==='GET'&&url.searchParams.get('public')==='1')return createArenaHandler(db,{publicOnly:true,passwordOnly:true})(request);
- if(service==='account')return createPasswordAccountHandler(db,{setupHash:env.ARENA_ORGANIZER_SETUP_HASH,clientIp})(request);
+ if(service==='account')return createPasswordAccountHandler(db,{ownerRecoveryHash:env.OWNER_RECOVERY_SHA256,setupHash:env.ARENA_ORGANIZER_SETUP_HASH,clientIp})(request);
  if(service==='manager')return createManagerHandler(db,{identity:await resolveManagerSession(request,db),clientIp})(request);
  if(service==='club')return createClubHandler(db,{identity:await resolveSession(request,db)})(request);
  if(service==='manager-proof')return createManagerProofHandler(db,{identity:await resolveSession(request,db)})(request);
